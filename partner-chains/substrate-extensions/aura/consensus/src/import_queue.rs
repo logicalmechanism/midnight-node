@@ -113,6 +113,9 @@ pub struct AuraVerifier<C, P: Pair, CIDP, B: BlockT, ID> {
 	check_for_equivocation: CheckForEquivocation,
 	telemetry: Option<TelemetryHandle>,
 	compatibility_mode: CompatibilityMode<NumberFor<B>>,
+	/// Trusted-relay mode: skip building inherent data and the runtime `check_inherents` call.
+	/// The seal (validator signature for the slot) is still checked.
+	skip_inherent_checks: bool,
 	_phantom: PhantomData<(fn() -> P, ID)>,
 }
 
@@ -130,8 +133,17 @@ impl<C, P: Pair, CIDP, B: BlockT, ID> AuraVerifier<C, P, CIDP, B, ID> {
 			check_for_equivocation,
 			telemetry,
 			compatibility_mode,
+			skip_inherent_checks: false,
 			_phantom: PhantomData,
 		}
+	}
+
+	/// Trusted-relay mode: when `skip` is true, imported blocks are not checked against
+	/// main-chain data (no inherent data is built and the runtime `check_inherents` call is
+	/// skipped). Only for non-validating nodes that trust GRANDPA finality instead.
+	pub(crate) fn skipping_inherent_checks(mut self, skip: bool) -> Self {
+		self.skip_inherent_checks = skip;
+		self
 	}
 }
 
@@ -206,7 +218,11 @@ where
 				// if the body is passed through, we need to use the runtime
 				// to check that the internally-set timestamp in the inherents
 				// actually matches the slot set in the seal.
-				if let Some(inner_body) = block.body.take() {
+				//
+				// Trusted-relay mode skips this whole check: the body stays in `block` untouched.
+				if let Some(inner_body) =
+					if self.skip_inherent_checks { None } else { block.body.take() }
+				{
 					let new_block = B::new(pre_header.clone(), inner_body);
 
 					let inherent_data_providers = create_inherent_data_provider(
@@ -274,6 +290,38 @@ where
 
 /// Start an import queue for the Aura consensus algorithm.
 pub fn import_queue<P, Block, I, C, S, CIDP, ID>(
+	params: ImportQueueParams<Block, I, C, S, CIDP>,
+) -> Result<DefaultImportQueue<Block>, sp_consensus::Error>
+where
+	Block: BlockT,
+	C::Api: BlockBuilderApi<Block> + AuraApi<Block, AuthorityId<P>> + ApiExt<Block>,
+	C: 'static
+		+ ProvideRuntimeApi<Block>
+		+ BlockOf
+		+ Send
+		+ Sync
+		+ AuxStore
+		+ UsageProvider<Block>
+		+ HeaderBackend<Block>
+		+ HeaderMetadata<Block, Error = sp_blockchain::Error>,
+	I: BlockImport<Block, Error = ConsensusError> + Send + Sync + 'static,
+	P: Pair + 'static,
+	P::Public: Codec + Debug,
+	P::Signature: Codec,
+	S: sp_core::traits::SpawnEssentialNamed,
+	CIDP: CurrentSlotProvider
+		+ CreateInherentDataProviders<Block, (Slot, <ID as InherentDigest>::Value)>
+		+ Sync
+		+ Send
+		+ 'static,
+	ID: InherentDigest + Send + Sync + 'static,
+{
+	import_queue_with_inherent_checks::<P, Block, I, C, S, CIDP, ID>(params, true)
+}
+
+/// Like [`import_queue`], but with `check_inherents: false` the verifier does not check imported
+/// blocks against main-chain data (trusted-relay mode). Seals are still verified.
+pub fn import_queue_with_inherent_checks<P, Block, I, C, S, CIDP, ID>(
 	ImportQueueParams {
 		block_import,
 		justification_import,
@@ -285,6 +333,7 @@ pub fn import_queue<P, Block, I, C, S, CIDP, ID>(
 		telemetry,
 		compatibility_mode,
 	}: ImportQueueParams<Block, I, C, S, CIDP>,
+	check_inherents: bool,
 ) -> Result<DefaultImportQueue<Block>, sp_consensus::Error>
 where
 	Block: BlockT,
@@ -316,7 +365,8 @@ where
 		check_for_equivocation,
 		telemetry,
 		compatibility_mode,
-	);
+	)
+	.skipping_inherent_checks(!check_inherents);
 
 	Ok(BasicQueue::new(verifier, Box::new(block_import), justification_import, spawner, registry))
 }

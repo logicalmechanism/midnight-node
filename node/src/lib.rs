@@ -37,4 +37,5 @@ pub mod rpc;
 pub mod service;
 pub mod sidechain_params_cmd;
 pub mod subscription_bounds;
+pub mod trusted_relay;
 mod util;

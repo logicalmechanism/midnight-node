@@ -59,6 +59,17 @@ pub struct MidnightCfg {
 	#[validate(custom = |s| maybe(s, path_exists))]
 	pub mock_registrations_file: Option<String>,
 
+	/// Trusted-relay mode (fork-only): follow the chain without a Cardano db-sync connection.
+	/// Imported blocks still need a valid validator seal, but their Cardano-derived inherents
+	/// (main-chain reference, committee selection, cNIGHT, federated authority, bridge) are not
+	/// re-checked; the node relies on GRANDPA finality instead. Refused together with --validator.
+	#[serde(default)]
+	pub trust_finality: bool,
+
+	/// Trusted-relay mode only: Koios REST base URL (e.g. https://preprod.koios.rest/api/v1),
+	/// used to answer `sidechain_getStatus`. Without it, that RPC returns an error.
+	pub koios_url: Option<String>,
+
 	/// see partner-chains EpochConfig
 	#[serde(rename = "mc__first_epoch_timestamp_millis")]
 	pub mc_first_epoch_timestamp_millis: u64,
@@ -129,6 +140,11 @@ fn main_chain_follower_vars(cfg: &MidnightCfg) -> Result<(), validation::Error> 
 			"{field} must be defined if ariadne is enabled (i.e. if use_main_chain_follower_mock is false)"
 		))
 	};
+
+	// Trusted-relay mode uses no main-chain follower, so none of its settings are required.
+	if cfg.trust_finality {
+		return Ok(());
+	}
 
 	if cfg.use_main_chain_follower_mock {
 		if cfg.mock_registrations_file.is_none() {
@@ -204,6 +220,17 @@ mod tests {
 			mc_slot_duration_millis: 1000,
 			..Default::default()
 		}
+	}
+
+	#[test]
+	fn trust_finality_needs_no_db_sync_settings() {
+		let cfg = MidnightCfg { trust_finality: true, ..good_cfg() };
+		assert!(main_chain_follower_vars(&cfg).is_ok());
+	}
+
+	#[test]
+	fn db_sync_settings_still_required_without_trust_finality() {
+		assert!(main_chain_follower_vars(&good_cfg()).is_err());
 	}
 
 	#[test]

@@ -268,16 +268,31 @@ pub fn new_partial(
 	storage_config: StorageInit,
 	tx_filter_config: TxFilterConfig,
 ) -> Result<MidnightService, ServiceError> {
+	let trust_finality = midnight_cfg.trust_finality;
+	if trust_finality && config.role.is_authority() {
+		return Err(ServiceError::Other(
+			"trust_finality cannot be combined with --validator: a validator must check Cardano data itself"
+				.into(),
+		));
+	}
+
 	let mc_follower_metrics = register_metrics_warn_errors(config.prometheus_registry());
 	let midnight_metrics =
 		MidnightDataSourceMetrics::register_warn_errors(config.prometheus_registry());
-	let data_sources = tokio::task::block_in_place(|| {
-		config.tokio_handle.block_on(create_cached_main_chain_follower_data_sources(
-			midnight_cfg.clone(),
-			mc_follower_metrics.clone(),
-			midnight_metrics.clone(),
-		))
-	})?;
+	let data_sources = if trust_finality {
+		crate::trusted_relay::log_banner(&midnight_cfg);
+		crate::trusted_relay::create_trusted_data_sources(&midnight_cfg).map_err(|e| {
+			ServiceError::Other(format!("failed to create trusted-relay data sources: {e}"))
+		})?
+	} else {
+		tokio::task::block_in_place(|| {
+			config.tokio_handle.block_on(create_cached_main_chain_follower_data_sources(
+				midnight_cfg.clone(),
+				mc_follower_metrics.clone(),
+				midnight_metrics.clone(),
+			))
+		})?
+	};
 
 	let telemetry = config
 		.telemetry_endpoints
@@ -415,7 +430,8 @@ pub fn new_partial(
 			ServiceError::Other(format!("incoherent consensus timing configuration: {e}"))
 		})?;
 
-	let import_queue = partner_chains_aura_import_queue::import_queue::<
+	// Trusted-relay mode keeps the seal check but skips the Cardano-derived inherent check.
+	let import_queue = partner_chains_aura_import_queue::import_queue_with_inherent_checks::<
 		AuraPair,
 		_,
 		_,
@@ -423,25 +439,28 @@ pub fn new_partial(
 		_,
 		_,
 		McHashInherentDigest,
-	>(ImportQueueParams {
-		block_import: grandpa_block_import.clone(),
-		justification_import: Some(Box::new(grandpa_block_import.clone())),
-		client: client.clone(),
-		create_inherent_data_providers: VerifierCIDP::new(
-			inherent_config,
-			client.clone(),
-			data_sources.mc_hash.clone(),
-			data_sources.authority_selection.clone(),
-			data_sources.cnight_observation.clone(),
-			data_sources.federated_authority_observation.clone(),
-			data_sources.bridge.clone(),
-		),
-		spawner: &task_manager.spawn_essential_handle(),
-		registry: config.prometheus_registry(),
-		check_for_equivocation: Default::default(),
-		telemetry: telemetry.as_ref().map(|x| x.handle()),
-		compatibility_mode: Default::default(),
-	})?;
+	>(
+		ImportQueueParams {
+			block_import: grandpa_block_import.clone(),
+			justification_import: Some(Box::new(grandpa_block_import.clone())),
+			client: client.clone(),
+			create_inherent_data_providers: VerifierCIDP::new(
+				inherent_config,
+				client.clone(),
+				data_sources.mc_hash.clone(),
+				data_sources.authority_selection.clone(),
+				data_sources.cnight_observation.clone(),
+				data_sources.federated_authority_observation.clone(),
+				data_sources.bridge.clone(),
+			),
+			spawner: &task_manager.spawn_essential_handle(),
+			registry: config.prometheus_registry(),
+			check_for_equivocation: Default::default(),
+			telemetry: telemetry.as_ref().map(|x| x.handle()),
+			compatibility_mode: Default::default(),
+		},
+		!trust_finality,
+	)?;
 
 	let partial_components = sc_service::PartialComponents {
 		client: client.clone(),
